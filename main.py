@@ -284,17 +284,13 @@ PAGE = """<!doctype html>
 @media (prefers-color-scheme:light){:root{--bg:#eef1f6;--panel:#ffffff;--panel2:#f6f8fb;--text:#10141b;--mute:#667085;--line:#e3e8ef}}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;padding:calc(16px + env(safe-area-inset-top)) 16px calc(40px + env(safe-area-inset-bottom));background:var(--bg);color:var(--text);font:16px -apple-system,system-ui,sans-serif;max-width:520px;margin:auto}
-.hero{position:relative;overflow:hidden;border-radius:24px;padding:22px 18px 18px;background:linear-gradient(150deg,var(--panel2),var(--panel));border:1px solid var(--line);text-align:center;margin-bottom:14px}
-.hero:before{content:"";position:absolute;left:50%;top:-90px;width:320px;height:200px;transform:translateX(-50%);background:radial-gradient(closest-side,rgba(99,102,241,.28),transparent);pointer-events:none}
+.hero{display:flex;justify-content:space-between;align-items:center;gap:10px;border-radius:18px;padding:12px 16px;background:linear-gradient(150deg,var(--panel2),var(--panel));border:1px solid var(--line);margin-bottom:12px}
 .chip{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:var(--mute);padding:5px 12px;border-radius:999px;background:var(--bg);border:1px solid var(--line)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--up);box-shadow:0 0 0 0 rgba(34,197,94,.6);animation:pulse 2s infinite}
 .dot.bad{background:var(--down);animation:none}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.55)}70%{box-shadow:0 0 0 9px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
-.big{position:relative;font-size:46px;font-weight:800;letter-spacing:-1.5px;margin:12px 0 2px;font-variant-numeric:tabular-nums;transition:color .3s}
+.big{font-size:32px;font-weight:800;letter-spacing:-1px;font-variant-numeric:tabular-nums;transition:color .3s}
 .big.up{color:var(--up)}.big.down{color:var(--down)}
-.sym{color:var(--mute);font-size:13px;letter-spacing:1px;font-weight:600}
-.next{position:relative;margin-top:12px;font-size:14px;color:var(--mute)}
-.next b{color:var(--text)}
 #problems{margin-bottom:12px}
 .prob{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);color:var(--down);border-radius:14px;padding:10px 14px;font-size:14px;margin-bottom:8px;word-break:break-word}
 .marker{display:flex;align-items:center;gap:10px;margin:2px 0 12px;color:var(--mute);font-size:13px;font-weight:700}
@@ -324,10 +320,8 @@ body{margin:0;padding:calc(16px + env(safe-area-inset-top)) 16px calc(40px + env
 #toast{position:fixed;left:14px;right:14px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:10;background:var(--text);color:var(--bg);padding:13px 16px;border-radius:14px;font-weight:700;display:none;text-align:center}
 </style></head><body>
 <div class="hero">
+  <span id="price" class="big">-</span>
   <span class="chip"><span id="dot" class="dot"></span><span id="state">Connecting</span></span>
-  <div id="price" class="big">-</div>
-  <div class="sym" id="sym">BTCUSDT</div>
-  <div class="next" id="next"></div>
 </div>
 <div id="problems"></div>
 <div id="list"></div>
@@ -360,7 +354,6 @@ function render(d,force){
   pe.textContent=fmt(p);
   if(prev!=null&&p!=null&&p!==prev){pe.className="big "+(p>prev?"up":"down");setTimeout(()=>{pe.className="big"},700)}
   prev=p;
-  document.getElementById("sym").textContent=d.symbol;
   const problems=[];
   if(d.last_error)problems.push("Price feed: "+d.last_error);
   if(d.last_call_error)problems.push("Last call error: "+d.last_call_error);
@@ -369,14 +362,6 @@ function render(d,force){
   document.getElementById("dot").className="dot"+(problems.length?" bad":"");
   document.getElementById("state").textContent=problems.length?"Problem":"Live";
   document.getElementById("problems").innerHTML=problems.map(x=>'<div class="prob">'+x+'</div>').join("");
-
-  let near=null;
-  Object.entries(d.alerts).forEach(([n,a])=>{
-    if(!a.armed||!a.primed||p==null)return;
-    const dist=Math.abs(a.level-p);
-    if(!near||dist<near.dist)near={n,dist,a};
-  });
-  document.getElementById("next").innerHTML=near?('Next: <b>'+near.n+'</b> at '+fmt(near.a.level)+' &middot; '+fmt(near.dist)+' away ('+(near.dist/p*100).toFixed(2)+'%)'):'No alerts armed';
 
   document.getElementById("foot").innerHTML="Running for "+ago(d.started_at)+" &middot; started "+when(d.started_at)+"<br>Updates every 2 seconds";
 
