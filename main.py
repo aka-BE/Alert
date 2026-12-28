@@ -20,6 +20,11 @@ SYMBOL = "BTCUSDT"
 POLL = float(os.getenv("POLL_SECONDS", "2"))
 PRICE_URL = "https://fapi.binance.com/fapi/v1/ticker/price"
 
+# Retry settings: call again if the call ends as no-answer or failed
+ATTEMPTS = int(os.getenv("CALL_ATTEMPTS", "5"))
+RING = int(os.getenv("RING_SECONDS", "40"))  # how long each call rings
+RETRY_GAP = int(os.getenv("RETRY_GAP", "5"))  # pause before the next attempt
+
 # Saved on the Railway Volume (mount path /data) so restarts don't lose state
 STATE_FILE = os.getenv("STATE_FILE", "/data/state.json")
 
@@ -38,6 +43,7 @@ status = {
     "last_save_error": None,
     "started_at": time.time(),
     "volume_mounted": os.path.ismount(os.path.dirname(STATE_FILE) or "/"),
+    "call_results": {},  # alert name -> list of call outcomes (since last restart)
 }
 
 
@@ -60,7 +66,6 @@ for name, (level, direction) in ALERT_DEFS.items():
     lvl = float(level)
     s = saved.get(name)
     if s and s.get("level") == lvl and s.get("direction") == direction:
-        # Same level as before the restart: keep its state
         alerts[name] = {
             "level": lvl,
             "direction": direction,
@@ -70,7 +75,6 @@ for name, (level, direction) in ALERT_DEFS.items():
             "fired_price": s.get("fired_price"),
         }
     else:
-        # New or changed level: start fresh
         alerts[name] = {
             "level": lvl,
             "direction": direction,
@@ -105,22 +109,62 @@ def authorized(request: Request) -> bool:
 async def place_call(name: str):
     return await asyncio.to_thread(
         lambda: client.calls.create(
-            to=TO_NUMBER, from_=FROM_NUMBER, url=f"{BASE_URL}/twiml?name={name}"
+            to=TO_NUMBER,
+            from_=FROM_NUMBER,
+            url=f"{BASE_URL}/twiml?name={name}",
+            timeout=RING,
         )
     )
 
 
+# Final call states from Twilio. "in-progress" means you picked up.
+ENDED = {"completed", "busy", "no-answer", "failed", "canceled"}
+RETRY = {"no-answer", "failed", "canceled"}
+
+
+async def wait_for_result(sid: str) -> str:
+    deadline = time.time() + RING + 30
+    st = "queued"
+    while time.time() < deadline:
+        await asyncio.sleep(2)
+        try:
+            call = await asyncio.to_thread(lambda: client.calls(sid).fetch())
+            st = call.status
+        except Exception as e:
+            print(f"Status check failed: {e}")
+            continue
+        if st in ENDED or st == "in-progress":
+            return st
+    return st
+
+
 async def fire(name: str):
+    results = status["call_results"].setdefault(name, [])
     # The lock makes simultaneous alerts call one after another, not at once
     async with call_lock:
-        try:
-            call = await place_call(name)
-            status["last_call_error"] = None
-            print(f"✅ {name}: call started {call.sid}")
-        except Exception as e:
-            status["last_call_error"] = str(e)
-            print(f"❌ {name}: error making call: {e}")
-        await asyncio.sleep(40)  # let this call finish before the next one
+        for attempt in range(1, ATTEMPTS + 1):
+            try:
+                call = await place_call(name)
+                status["last_call_error"] = None
+                print(f"✅ {name}: call {attempt}/{ATTEMPTS} started {call.sid}")
+            except Exception as e:
+                status["last_call_error"] = str(e)
+                print(f"❌ {name}: error making call: {e}")
+                results.append("error")
+                if attempt < ATTEMPTS:
+                    await asyncio.sleep(RETRY_GAP)
+                continue
+
+            result = await wait_for_result(call.sid)
+            results.append(result)
+            print(f"📞 {name}: attempt {attempt} ended as {result}")
+
+            if result not in RETRY:
+                # completed, busy (declined) or answered: you got it, stop
+                return
+            if attempt < ATTEMPTS:
+                await asyncio.sleep(RETRY_GAP)
+        print(f"⚠️ {name}: no answer after {ATTEMPTS} attempts, giving up")
 
 
 async def watcher():
@@ -152,8 +196,6 @@ async def watcher():
                             a["fired_price"] = price
                             changed = True
                             asyncio.create_task(fire(name))
-                        # not primed: price was already past the level when it
-                        # was set, so wait for it to come back and cross again
                     elif not a["primed"]:
                         a["primed"] = True
                         changed = True
@@ -195,6 +237,7 @@ async def twiml(request: Request):
 
 @app.get("/test")
 async def test(request: Request):
+    # One single call, no retries
     if not authorized(request):
         return Response("Forbidden", status_code=403)
     call = await place_call("test")
