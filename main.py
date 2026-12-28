@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse
 from twilio.rest import Client
 
 ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
@@ -220,9 +221,92 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-@app.get("/")
-async def health():
+@app.get("/json")
+async def status_json():
     return {"status": "ok", "symbol": SYMBOL, **status, "alerts": alerts}
+
+
+PAGE = """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC Alerts</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--text:#14171a;--mute:#6b7280;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--line:#e5e7eb}
+@media (prefers-color-scheme:dark){:root{--bg:#0b0d10;--card:#16191d;--text:#e8eaed;--mute:#8b93a0;--line:#262b31}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--text);font:16px -apple-system,system-ui,sans-serif;max-width:520px;margin:auto}
+.banner{padding:10px 14px;border-radius:12px;font-weight:600;margin-bottom:12px;color:#fff}
+.banner.ok{background:var(--ok)}.banner.bad{background:var(--bad)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.name{font-weight:700;font-size:18px}
+.lvl{font-size:20px;font-weight:600}
+.sub{color:var(--mute);font-size:14px;margin-top:4px}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;font-weight:600;color:#fff}
+.armed{background:var(--ok)}.fired{background:var(--mute)}.wait{background:var(--warn)}
+.price{background:var(--text);color:var(--bg);border-radius:14px;padding:12px 16px;margin-bottom:10px;text-align:center}
+.price b{font-size:26px}
+.price small{display:block;opacity:.7;margin-top:2px}
+.foot{color:var(--mute);font-size:13px;margin-top:14px;line-height:1.5}
+.err{font-size:14px;margin-top:4px;word-break:break-word;font-weight:400}
+</style></head><body>
+<div id="banner" class="banner ok">Loading...</div>
+<div id="list"></div>
+<div class="foot" id="foot"></div>
+<script>
+const fmt=n=>n==null?"-":Number(n).toLocaleString(undefined,{maximumFractionDigits:1});
+const when=t=>t?new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"}):"-";
+function ago(t){let s=Math.max(0,Date.now()/1000-t),d=Math.floor(s/86400);s%=86400;let h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);return(d?d+"d ":"")+(h?h+"h ":"")+m+"m"}
+async function load(){
+  try{
+    const d=await (await fetch("/json")).json();
+    const p=d.last_price;
+    const problems=[];
+    if(d.last_error)problems.push("Price feed: "+d.last_error);
+    if(d.last_call_error)problems.push("Last call error: "+d.last_call_error);
+    if(d.last_save_error)problems.push("Save error: "+d.last_save_error);
+    if(!d.volume_mounted)problems.push("Volume not mounted: state will be lost on restart");
+    const b=document.getElementById("banner");
+    if(problems.length){b.className="banner bad";b.innerHTML="Problem detected"+problems.map(x=>'<div class="err">'+x+'</div>').join("")}
+    else{b.className="banner ok";b.textContent="Everything OK"}
+
+    const items=Object.entries(d.alerts).map(([n,a])=>({t:"a",n,a,lvl:a.level}));
+    items.push({t:"p",lvl:p==null?0:p});
+    items.sort((x,y)=>y.lvl-x.lvl);
+
+    document.getElementById("list").innerHTML=items.map(it=>{
+      if(it.t==="p")return '<div class="price"><b>'+fmt(p)+'</b><small>'+d.symbol+' live price</small></div>';
+      const a=it.a;
+      let pill,line;
+      if(!a.armed){pill='<span class="pill fired">Fired</span>';line="at "+fmt(a.fired_price)+", "+when(a.fired_at)}
+      else if(!a.primed){pill='<span class="pill wait">Waiting</span>';line="price is past the level, waiting for it to come back and cross"}
+      else{
+        pill='<span class="pill armed">Armed</span>';
+        const dist=a.direction==="above"?a.level-p:p-a.level;
+        const pct=p?(dist/p*100):0;
+        line=fmt(Math.abs(dist))+" ("+Math.abs(pct).toFixed(2)+"%) away";
+      }
+      const arrow=a.direction==="above"?"&#9650; crosses above":"&#9660; crosses below";
+      const res=(d.call_results[it.n]||[]);
+      return '<div class="card"><div class="row"><span class="name">'+it.n+'</span><span class="lvl">'+fmt(a.level)+'</span></div>'
+        +'<div class="row" style="margin-top:6px"><span class="sub">'+arrow+'</span>'+pill+'</div>'
+        +'<div class="sub">'+line+'</div>'
+        +(res.length?'<div class="sub">Calls: '+res.join(", ")+'</div>':'')+'</div>';
+    }).join("");
+
+    document.getElementById("foot").innerHTML="Running for "+ago(d.started_at)+" (started "+when(d.started_at)+")<br>Updates every 2 seconds";
+  }catch(e){
+    const b=document.getElementById("banner");b.className="banner bad";b.textContent="Cannot reach the service";
+  }
+}
+load();setInterval(load,2000);
+</script></body></html>"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    return PAGE
 
 
 @app.api_route("/twiml", methods=["GET", "POST"])
