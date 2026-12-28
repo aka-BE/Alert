@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -19,6 +20,9 @@ SYMBOL = "BTCUSDT"
 POLL = float(os.getenv("POLL_SECONDS", "2"))
 PRICE_URL = "https://fapi.binance.com/fapi/v1/ticker/price"
 
+# Saved on the Railway Volume (mount path /data) so restarts don't lose state
+STATE_FILE = os.getenv("STATE_FILE", "/data/state.json")
+
 # name -> (level from Railway variable, direction)
 ALERT_DEFS = {
     "A1": (os.getenv("A1"), "above"),
@@ -27,21 +31,71 @@ ALERT_DEFS = {
     "B2": (os.getenv("B2"), "below"),
 }
 
-# Only alerts with a level set are active
+status = {
+    "last_price": None,
+    "last_error": None,
+    "last_call_error": None,
+    "last_save_error": None,
+    "started_at": time.time(),
+    "volume_mounted": os.path.ismount(os.path.dirname(STATE_FILE) or "/"),
+}
+
+
+def load_saved() -> dict:
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+# armed  = alert is waiting to fire
+# primed = the price has been seen on the "near" side of the level since the
+#          alert was set or re-armed, so a move past the level is a real cross
+saved = load_saved()
 alerts = {}
 for name, (level, direction) in ALERT_DEFS.items():
-    if level:
+    if not level:
+        continue
+    lvl = float(level)
+    s = saved.get(name)
+    if s and s.get("level") == lvl and s.get("direction") == direction:
+        # Same level as before the restart: keep its state
         alerts[name] = {
-            "level": float(level),
+            "level": lvl,
+            "direction": direction,
+            "armed": bool(s.get("armed", True)),
+            "primed": bool(s.get("primed", False)),
+            "fired_at": s.get("fired_at"),
+            "fired_price": s.get("fired_price"),
+        }
+    else:
+        # New or changed level: start fresh
+        alerts[name] = {
+            "level": lvl,
             "direction": direction,
             "armed": True,
+            "primed": False,
             "fired_at": None,
             "fired_price": None,
         }
 
+
+def save_state():
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(alerts, f)
+        os.replace(tmp, STATE_FILE)
+        status["last_save_error"] = None
+    except Exception as e:
+        status["last_save_error"] = str(e)
+        print(f"State save error: {e}")
+
+
 client = Client(ACCOUNT_SID, AUTH_TOKEN)
 call_lock = asyncio.Lock()
-status = {"last_price": None, "last_error": None, "last_call_error": None}
 
 
 def authorized(request: Request) -> bool:
@@ -70,7 +124,7 @@ async def fire(name: str):
 
 
 async def watcher():
-    prev = None
+    first = True
     async with httpx.AsyncClient(timeout=10) as http:
         while True:
             try:
@@ -80,21 +134,33 @@ async def watcher():
                 status["last_price"] = price
                 status["last_error"] = None
 
-                if prev is not None:
-                    for name, a in alerts.items():
-                        if not a["armed"]:
-                            continue
-                        if a["direction"] == "above":
-                            crossed = prev < a["level"] <= price
-                        else:
-                            crossed = prev > a["level"] >= price
-                        if crossed:
-                            print(f"🚨 {name}: {SYMBOL} crossed {a['direction']} {a['level']} at {price}")
+                changed = False
+                for name, a in alerts.items():
+                    if not a["armed"]:
+                        continue
+                    if a["direction"] == "above":
+                        beyond = price >= a["level"]
+                    else:
+                        beyond = price <= a["level"]
+
+                    if beyond:
+                        if a["primed"]:
+                            tag = " (catch-up after restart)" if first else ""
+                            print(f"🚨 {name}: {SYMBOL} {a['direction']} {a['level']} at {price}{tag}")
                             a["armed"] = False
                             a["fired_at"] = time.time()
                             a["fired_price"] = price
+                            changed = True
                             asyncio.create_task(fire(name))
-                prev = price
+                        # not primed: price was already past the level when it
+                        # was set, so wait for it to come back and cross again
+                    elif not a["primed"]:
+                        a["primed"] = True
+                        changed = True
+
+                if changed:
+                    save_state()  # saved before the call, so it can't repeat
+                first = False
             except Exception as e:
                 status["last_error"] = str(e)
                 print(f"Price fetch error: {e}")
@@ -103,6 +169,7 @@ async def watcher():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    save_state()
     task = asyncio.create_task(watcher())
     yield
     task.cancel()
@@ -144,4 +211,6 @@ async def rearm(request: Request):
     for n in targets:
         if n in alerts:
             alerts[n]["armed"] = True
+            alerts[n]["primed"] = False  # waits for a fresh cross
+    save_state()
     return {"rearmed": targets}
