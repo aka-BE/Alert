@@ -320,8 +320,8 @@ body{margin:0;padding:calc(16px + env(safe-area-inset-top)) 16px calc(40px + env
 #toast{position:fixed;left:14px;right:14px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:10;background:var(--text);color:var(--bg);padding:13px 16px;border-radius:14px;font-weight:700;display:none;text-align:center}
 </style></head><body>
 <div class="hero">
-  <span id="price" class="big">-</span>
   <span class="chip"><span id="dot" class="dot"></span><span id="state">Connecting</span></span>
+  <span id="price" class="big">-</span>
 </div>
 <div id="problems"></div>
 <div id="list"></div>
