@@ -6,14 +6,14 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from twilio.rest import Client
 
 ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
 AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
 FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER")
 TO_NUMBER = os.getenv("MY_PHONE_NUMBER")
-SECRET = os.getenv("SECRET")  # optional, protects /test and /rearm
+SECRET = os.getenv("SECRET")  # optional: if set, /test, /rearm and editing need ?key=
 
 BASE_URL = "https://alert-production-f2becb6a.up.railway.app"
 
@@ -28,6 +28,7 @@ RETRY_GAP = int(os.getenv("RETRY_GAP", "5"))  # pause before the next attempt
 
 # Saved on the Railway Volume (mount path /data) so restarts don't lose state
 STATE_FILE = os.getenv("STATE_FILE", "/data/state.json")
+LEVELS_FILE = os.getenv("LEVELS_FILE", "/data/levels.json")  # levels edited on the page
 
 # name -> (level from Railway variable, direction)
 ALERT_DEFS = {
@@ -48,21 +49,34 @@ status = {
 }
 
 
-def load_saved() -> dict:
+def load_json(path: str) -> dict:
     try:
-        with open(STATE_FILE) as f:
+        with open(path) as f:
             return json.load(f)
     except Exception:
         return {}
 
 
+def fresh(level: float, direction: str) -> dict:
+    return {
+        "level": level,
+        "direction": direction,
+        "armed": True,
+        "primed": False,
+        "fired_at": None,
+        "fired_price": None,
+    }
+
+
 # armed  = alert is waiting to fire
 # primed = the price has been seen on the "near" side of the level since the
 #          alert was set or re-armed, so a move past the level is a real cross
-saved = load_saved()
+saved = load_json(STATE_FILE)
+overrides = load_json(LEVELS_FILE)  # levels set from the page beat Railway variables
 alerts = {}
-for name, (level, direction) in ALERT_DEFS.items():
-    if not level:
+for name, (env_level, direction) in ALERT_DEFS.items():
+    level = overrides.get(name, env_level)
+    if level in (None, ""):
         continue
     lvl = float(level)
     s = saved.get(name)
@@ -76,23 +90,21 @@ for name, (level, direction) in ALERT_DEFS.items():
             "fired_price": s.get("fired_price"),
         }
     else:
-        alerts[name] = {
-            "level": lvl,
-            "direction": direction,
-            "armed": True,
-            "primed": False,
-            "fired_at": None,
-            "fired_price": None,
-        }
+        alerts[name] = fresh(lvl, direction)
+
+
+def write_json(path: str, data: dict):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
 
 
 def save_state():
     try:
-        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(alerts, f)
-        os.replace(tmp, STATE_FILE)
+        write_json(STATE_FILE, alerts)
+        write_json(LEVELS_FILE, overrides)
         status["last_save_error"] = None
     except Exception as e:
         status["last_save_error"] = str(e)
@@ -226,6 +238,31 @@ async def status_json():
     return {"status": "ok", "symbol": SYMBOL, **status, "alerts": alerts}
 
 
+@app.post("/set")
+async def set_level(request: Request):
+    # Change one alert's level from the page. Needs the key only if SECRET is set.
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "bad request"}, status_code=400)
+    if SECRET and body.get("key") != SECRET:
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
+    name = body.get("name")
+    if name not in ALERT_DEFS:
+        return JSONResponse({"error": "unknown alert"}, status_code=400)
+    try:
+        lvl = float(body.get("level"))
+        if lvl <= 0:
+            raise ValueError
+    except Exception:
+        return JSONResponse({"error": "level must be a positive number"}, status_code=400)
+    alerts[name] = fresh(lvl, ALERT_DEFS[name][1])
+    overrides[name] = lvl
+    status["call_results"].pop(name, None)
+    save_state()
+    return {"ok": True, "name": name, "level": lvl}
+
+
 PAGE = """<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -250,14 +287,32 @@ body{margin:0;padding:16px;background:var(--bg);color:var(--text);font:16px -app
 .price small{display:block;opacity:.7;margin-top:2px}
 .foot{color:var(--mute);font-size:13px;margin-top:14px;line-height:1.5}
 .err{font-size:14px;margin-top:4px;word-break:break-word;font-weight:400}
+.edit{display:flex;gap:8px;margin-top:10px}
+.edit input{flex:1;min-width:0;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:16px}
+.edit button{padding:9px 16px;border-radius:10px;border:0;background:var(--ok);color:#fff;font-weight:600;font-size:16px}
+#msg{margin:0 0 10px 2px}
 </style></head><body>
 <div id="banner" class="banner ok">Loading...</div>
+<div id="msg" class="sub"></div>
 <div id="list"></div>
 <div class="foot" id="foot"></div>
 <script>
+const KEY=new URLSearchParams(location.search).get("key");
 const fmt=n=>n==null?"-":Number(n).toLocaleString(undefined,{maximumFractionDigits:1});
 const when=t=>t?new Date(t*1000).toLocaleString([],{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"}):"-";
 function ago(t){let s=Math.max(0,Date.now()/1000-t),d=Math.floor(s/86400);s%=86400;let h=Math.floor(s/3600);s%=3600;let m=Math.floor(s/60);return(d?d+"d ":"")+(h?h+"h ":"")+m+"m"}
+async function save(n){
+  const v=document.getElementById("in-"+n).value;
+  if(v==="")return;
+  const msg=document.getElementById("msg");
+  try{
+    const r=await fetch("/set",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:n,level:v,key:KEY})});
+    const j=await r.json();
+    msg.textContent=r.ok?(n+" set to "+fmt(j.level)+" and re-armed"):("Error: "+(j.error||r.status));
+  }catch(e){msg.textContent="Error: cannot reach the service"}
+  if(document.activeElement)document.activeElement.blur();
+  load();
+}
 async function load(){
   try{
     const d=await (await fetch("/json")).json();
@@ -270,6 +325,9 @@ async function load(){
     const b=document.getElementById("banner");
     if(problems.length){b.className="banner bad";b.innerHTML="Problem detected"+problems.map(x=>'<div class="err">'+x+'</div>').join("")}
     else{b.className="banner ok";b.textContent="Everything OK"}
+
+    // don't redraw while you are typing in a box
+    if(document.activeElement&&document.activeElement.tagName==="INPUT")return;
 
     const items=Object.entries(d.alerts).map(([n,a])=>({t:"a",n,a,lvl:a.level}));
     items.push({t:"p",lvl:p==null?0:p});
@@ -289,10 +347,12 @@ async function load(){
       }
       const arrow=a.direction==="above"?"&#9650; crosses above":"&#9660; crosses below";
       const res=(d.call_results[it.n]||[]);
+      const edit='<div class="edit"><input id="in-'+it.n+'" type="number" inputmode="decimal" step="any" placeholder="New level"><button data-n="'+it.n+'" onclick="save(this.dataset.n)">Save</button></div>';
       return '<div class="card"><div class="row"><span class="name">'+it.n+'</span><span class="lvl">'+fmt(a.level)+'</span></div>'
         +'<div class="row" style="margin-top:6px"><span class="sub">'+arrow+'</span>'+pill+'</div>'
         +'<div class="sub">'+line+'</div>'
-        +(res.length?'<div class="sub">Calls: '+res.join(", ")+'</div>':'')+'</div>';
+        +(res.length?'<div class="sub">Calls: '+res.join(", ")+'</div>':'')
+        +edit+'</div>';
     }).join("");
 
     document.getElementById("foot").innerHTML="Running for "+ago(d.started_at)+" (started "+when(d.started_at)+")<br>Updates every 2 seconds";
